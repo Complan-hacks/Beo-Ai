@@ -245,12 +245,22 @@ class RemoteBridgeService:
                 await q.answer(out.get("response", "Done.")[:180])
                 await q.edit_message_text(out.get("response", "Done."))
 
+            last_net_log = {"ts": 0.0}
+
+            async def _on_error(_update: object, ctx: ContextTypes.DEFAULT_TYPE):
+                err = getattr(ctx, "error", None)
+                now = asyncio.get_running_loop().time()
+                if (now - last_net_log["ts"]) >= 60.0:
+                    last_net_log["ts"] = now
+                    print(f"[RemoteBridge] Telegram connection error (retrying quietly): {err}")
+
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
             app = Application.builder().token(token).build()
             app.add_handler(MessageHandler(filters.TEXT, _on_text))
             app.add_handler(MessageHandler(filters.VOICE, _on_voice))
             app.add_handler(CallbackQueryHandler(_on_callback))
+            app.add_error_handler(_on_error)
             app.run_polling(stop_signals=None)
         except Exception as exc:
             print(f"[RemoteBridge] Telegram loop exited: {exc}")

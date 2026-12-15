@@ -57,6 +57,10 @@ def _get_openrouter_key() -> str:
     return (os.getenv("OPENROUTER_API_KEY") or "").strip()
 
 
+def _get_groq_key() -> str:
+    return (os.getenv("GROQ_API_KEY") or "").strip()
+
+
 def active_provider_name() -> str:
     """Return the preferred active LLM provider based on privacy mode, config, and API keys."""
     try:
@@ -66,12 +70,16 @@ def active_provider_name() -> str:
     except Exception:
         pass
     pref = (os.getenv("BUDDHA_LLM_PROVIDER", LLM_PROVIDER) or "auto").strip().lower()
+    if pref == "groq" and _get_groq_key():
+        return "groq"
     if pref == "gemini" and _get_gemini_key():
         return "gemini"
     if pref == "openrouter" and _get_openrouter_key():
         return "openrouter"
     if pref == "ollama":
         return "ollama"
+    if _get_groq_key():
+        return "groq"
     if _get_gemini_key():
         return "gemini"
     if _get_openrouter_key():
@@ -80,7 +88,7 @@ def active_provider_name() -> str:
 
 
 def has_cloud_provider() -> bool:
-    return active_provider_name() in ("gemini", "openrouter")
+    return active_provider_name() in ("groq", "gemini", "openrouter")
 
 
 def is_any_llm_available() -> bool:
@@ -187,11 +195,51 @@ def _call_gemini(
                 model=cand_model,
                 thinking="".join(thought_chunks).strip(),
             )
+        except requests.exceptions.ConnectionError as exc:
+            last_err = str(exc)
+            break
         except Exception as exc:
             last_err = str(exc)
             continue
 
     return LLMResponse("", "gemini", target_model, error=last_err)
+
+
+def _call_groq(
+    messages: List[Dict[str, str]],
+    model: Optional[str] = None,
+    temperature: float = 0.4,
+    max_tokens: int = 1000,
+    json_mode: bool = False,
+    timeout: int = 15,
+) -> LLMResponse:
+    api_key = _get_groq_key()
+    if not api_key:
+        return LLMResponse("", "groq", "", error="GROQ_API_KEY not configured")
+    target_model = model or (os.getenv("GROQ_MODEL") or "qwen/qwen3.8-27b").strip()
+    payload: Dict[str, Any] = {
+        "model": target_model,
+        "messages": [{"role": m.get("role", "user"), "content": m.get("content", "")} for m in messages],
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+    if json_mode and "gpt-oss" not in target_model.lower():
+        payload["response_format"] = {"type": "json_object"}
+    try:
+        resp = requests.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            json=payload,
+            timeout=timeout,
+        )
+        if resp.status_code != 200:
+            return LLMResponse("", "groq", target_model, error=f"HTTP {resp.status_code}: {resp.text[:300]}")
+        data = resp.json()
+        choice = (data.get("choices") or [{}])[0]
+        content = (choice.get("message", {}).get("content") or "").strip()
+        return LLMResponse(content=content, provider="groq", model=target_model)
+    except Exception as exc:
+        return LLMResponse("", "groq", target_model, error=str(exc))
 
 
 def _call_openrouter(
@@ -361,7 +409,7 @@ def chat(
         privacy_mode = CloudGuard.get_privacy_mode()
         if privacy_mode == "cloud":
             allow_ollama_fallback = False
-        if provider in ("gemini", "openrouter"):
+        if provider in ("groq", "gemini", "openrouter"):
             sanitized_msgs = []
             for m in messages:
                 c_txt, _ = CloudGuard.sanitize_for_cloud(m.get("content", ""))
@@ -369,6 +417,29 @@ def chat(
             cloud_messages = sanitized_msgs
     except Exception:
         pass
+
+    if provider == "groq":
+        res = _call_groq(
+            cloud_messages,
+            model=model if (model and "gemini" not in model) else None,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            json_mode=json_mode,
+            timeout=timeout,
+        )
+        if not res.error and res.content:
+            return res
+        if _get_gemini_key():
+            g_res = _call_gemini(cloud_messages, temperature=temperature, max_tokens=max_tokens, json_mode=json_mode, image_bytes=image_bytes, image_mime=image_mime, thinking=thinking, timeout=timeout)
+            if not g_res.error and g_res.content:
+                return g_res
+        if _get_openrouter_key() and not image_bytes:
+            or_res = _call_openrouter(cloud_messages, temperature=temperature, max_tokens=max_tokens, json_mode=json_mode, timeout=timeout)
+            if not or_res.error and or_res.content:
+                return or_res
+        if allow_ollama_fallback and not image_bytes:
+            return _call_ollama(messages, model=FAST_MODEL, temperature=temperature, max_tokens=max_tokens, json_mode=json_mode, num_ctx=num_ctx, thinking=thinking)
+        return res
 
     if provider == "gemini":
         res = _call_gemini(

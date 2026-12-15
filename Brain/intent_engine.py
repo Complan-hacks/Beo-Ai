@@ -430,7 +430,7 @@ class IntentEngine:
             # Build the prompt
             prompt = get_intent_prompt(user_input)
 
-            # Fast cloud classification (Gemini / OpenRouter) when configured
+            # Fast cloud classification (Groq / Gemini / OpenRouter) when configured
             if has_cloud_provider():
                 cloud_resp = llm_generate(
                     prompt,
@@ -439,6 +439,8 @@ class IntentEngine:
                     json_mode=True,
                     thinking=False,
                     allow_ollama_fallback=False,
+                    task_type="intent",
+                    tier="fast",
                 )
                 if not cloud_resp.error and cloud_resp.content:
                     return self._parse_response(cloud_resp.content, user_input)

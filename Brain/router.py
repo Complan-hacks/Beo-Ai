@@ -666,7 +666,7 @@ class ModelRouter:
                     ],
                 }
             payload = {"model": model, "messages": api_msgs, "temperature": temperature, "max_tokens": max_tokens}
-            if json_mode:
+            if json_mode and "gpt-oss" not in str(model).lower():
                 payload["response_format"] = {"type": "json_object"}
             headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
             resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
