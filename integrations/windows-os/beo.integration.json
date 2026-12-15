@@ -1,0 +1,70 @@
+{
+  "id": "windows-os",
+  "name": "Windows OS & UIA Automation",
+  "version": "1.0.0",
+  "type": "python-plugin",
+  "entrypoint": "plugin.py",
+  "permissions": {
+    "filesystem": ["user_dirs"],
+    "network": "none",
+    "os": ["win32_window", "uiautomation", "powershell"]
+  },
+  "tools": [
+    {
+      "name": "largest_folders",
+      "description": "Compute largest subdirectories in a target folder and spawn a ranked GlanceCard.",
+      "access_level": "read",
+      "fast_intents": [
+        "^(?:what\\s+is|what's|show|find|list|what\\s+are)?(?:\\s+the)?\\s*largest\\s+folders?(?:\\s+(?:in|inside|under)\\s+(?P<path>.+))?$",
+        "^(?:biggest|heaviest)\\s+folders?(?:\\s+(?:in|inside|under)\\s+(?P<path>.+))?$"
+      ]
+    },
+    {
+      "name": "snap_window",
+      "description": "Snap active or named window left, right, maximize, or minimize via Win32 APIs.",
+      "access_level": "read",
+      "fast_intents": [
+        "^snap\\s+(?:(?P<window>.+?)\\s+)?(?P<direction>left|right|maximize|minimize|max|min)$"
+      ]
+    },
+    {
+      "name": "launch_app",
+      "description": "Launch a Windows desktop application.",
+      "access_level": "read",
+      "fast_intents": []
+    },
+    {
+      "name": "run_powershell",
+      "description": "Run a PowerShell command in a target working directory (Risk-Gated).",
+      "access_level": "write",
+      "fast_intents": [
+        "^(?:run\\s+)?powershell\\s+(?P<command>.+)$"
+      ],
+      "confirmation_fields": [
+        {"name": "command", "label": "PowerShell Command", "type": "textarea"},
+        {"name": "cwd", "label": "Working Directory", "type": "text", "default": "."}
+      ]
+    },
+    {
+      "name": "whatsapp_send_message",
+      "description": "Open WhatsApp Desktop via UIA, verify target chat header, type and send message.",
+      "access_level": "destructive",
+      "fast_intents": [],
+      "confirmation_fields": [
+        {"name": "contact", "label": "Recipient Contact", "type": "text"},
+        {"name": "message", "label": "Message Text", "type": "textarea"}
+      ]
+    },
+    {
+      "name": "desktop_gui_action",
+      "description": "General Windows UIA + vision fallback desktop control automation.",
+      "access_level": "write",
+      "fast_intents": [],
+      "confirmation_fields": [
+        {"name": "action", "label": "Action (click|type|focus)", "type": "text"},
+        {"name": "target", "label": "Control / Element Name", "type": "text"},
+        {"name": "value", "label": "Optional Text Value", "type": "text"}
+      ]
+    }
+  ]
+}

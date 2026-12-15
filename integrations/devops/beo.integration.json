@@ -1,0 +1,63 @@
+{
+  "id": "devops",
+  "name": "Git, GitHub & SSH/Docker DevOps",
+  "version": "1.0.0",
+  "type": "python-plugin",
+  "entrypoint": "plugin.py",
+  "permissions": {
+    "filesystem": ["workspace"],
+    "network": "ssh_github",
+    "os": ["git", "gh", "ssh", "docker"]
+  },
+  "tools": [
+    {
+      "name": "git_status_diff",
+      "description": "Inspect git branch, working tree status, diff stat, and recent commits.",
+      "access_level": "read",
+      "fast_intents": [
+        "^(?:check|show)\\s+git\\s+(?:status|diff)(?:\\s+in\\s+(?P<repo>.+))?$"
+      ]
+    },
+    {
+      "name": "git_commit_and_push",
+      "description": "Stage, commit, and optionally push git changes (Risk-Gated).",
+      "access_level": "write",
+      "fast_intents": [],
+      "confirmation_fields": [
+        {"name": "repo", "label": "Repository Directory", "type": "text", "default": "."},
+        {"name": "message", "label": "Commit Message", "type": "text"},
+        {"name": "push", "label": "Push to Remote (true|false)", "type": "text", "default": "false"}
+      ]
+    },
+    {
+      "name": "github_pr_issues",
+      "description": "List GitHub pull requests or issues via `gh` CLI or GitHub API token in keyring.",
+      "access_level": "read",
+      "fast_intents": [
+        "^(?:show|list|check)\\s+github\\s+(?P<kind>prs?|pull\\s+requests?|issues?)(?:\\s+(?:for|in)\\s+(?P<repo>\\S+))?$"
+      ]
+    },
+    {
+      "name": "ssh_exec_or_logs",
+      "description": "Execute SSH health/log commands on a remote Linux VPS using paramiko + keyring credentials (Risk-Gated).",
+      "access_level": "write",
+      "fast_intents": [],
+      "confirmation_fields": [
+        {"name": "host", "label": "SSH Host / IP", "type": "text"},
+        {"name": "username", "label": "SSH Username", "type": "text"},
+        {"name": "command", "label": "Remote Command", "type": "textarea", "default": "uptime && df -h"}
+      ]
+    },
+    {
+      "name": "docker_manage",
+      "description": "Inspect Docker containers, tail logs, or restart services locally or over SSH (Risk-Gated).",
+      "access_level": "write",
+      "fast_intents": [],
+      "confirmation_fields": [
+        {"name": "action", "label": "Action (ps|logs|restart|start|stop)", "type": "text", "default": "ps"},
+        {"name": "container", "label": "Container Name or ID", "type": "text"},
+        {"name": "host", "label": "Optional Remote SSH Host", "type": "text"}
+      ]
+    }
+  ]
+}

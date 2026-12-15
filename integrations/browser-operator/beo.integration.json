@@ -1,0 +1,34 @@
+{
+  "id": "browser-operator",
+  "name": "Live Browser Operator (Playwright)",
+  "version": "1.0.0",
+  "type": "python-plugin",
+  "entrypoint": "plugin.py",
+  "permissions": {
+    "filesystem": ["user_dirs"],
+    "network": "browser_automation",
+    "os": ["playwright"]
+  },
+  "tools": [
+    {
+      "name": "browser_navigate_and_extract",
+      "description": "Open a URL in Playwright Chromium, wait for dynamic JS, extract structured text, links, tables, and screenshot.",
+      "access_level": "read",
+      "fast_intents": [
+        "^(?:extract|scrape|inspect)\\s+(?:page|url|site)\\s+(?P<url>https?://\\S+)$"
+      ]
+    },
+    {
+      "name": "browser_interact",
+      "description": "Click elements, fill forms, submit dashboards, or download files via Playwright with live GlanceCard preview (Risk-Gated).",
+      "access_level": "write",
+      "fast_intents": [],
+      "confirmation_fields": [
+        {"name": "url", "label": "Target URL", "type": "text"},
+        {"name": "action", "label": "Action (click|fill|submit|download)", "type": "text", "default": "click"},
+        {"name": "selector", "label": "CSS Selector or Visible Text", "type": "text"},
+        {"name": "value", "label": "Input Value (for fill)", "type": "text"}
+      ]
+    }
+  ]
+}

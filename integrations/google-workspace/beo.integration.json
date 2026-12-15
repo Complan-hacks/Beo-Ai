@@ -1,0 +1,33 @@
+{
+  "id": "google-workspace",
+  "name": "Google Workspace Bridge (Apps Script + OAuth Keyring)",
+  "version": "1.0.0",
+  "type": "python-plugin",
+  "entrypoint": "plugin.py",
+  "modes": ["apps_script_bridge", "oauth_keyring"],
+  "permissions": {
+    "filesystem": [],
+    "network": "google_workspace",
+    "os": ["keyring"]
+  },
+  "tools": [
+    {
+      "name": "workspace_triage_inbox",
+      "description": "Triage unread Gmail inbox messages via Apps Script or keyring OAuth.",
+      "access_level": "read",
+      "fast_intents": []
+    },
+    {
+      "name": "workspace_calendar_events",
+      "description": "List upcoming Google Calendar events.",
+      "access_level": "read",
+      "fast_intents": []
+    },
+    {
+      "name": "workspace_drive_search",
+      "description": "Search files and documents inside Google Drive.",
+      "access_level": "read",
+      "fast_intents": []
+    }
+  ]
+}
