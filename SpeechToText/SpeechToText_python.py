@@ -496,12 +496,21 @@ def _transcribe_with_fallback(pcm16_bytes: bytes, sample_rate: int = 16000) -> s
         return text
     if os.getenv("BEO_GOOGLE_STT_FALLBACK", "1") != "0":
         try:
+            from SpeechToText.voice_pipeline import normalize_pcm16_for_stt
+            norm_pcm = normalize_pcm16_for_stt(pcm16_bytes)
             rec = sr.Recognizer()
-            audio = sr.AudioData(pcm16_bytes, sample_rate, 2)
+            audio = sr.AudioData(norm_pcm, sample_rate, 2)
             text = (rec.recognize_google(audio) or "").strip()
         except Exception:
             pass
     return text
+
+
+_WHISPER_NOISE_PHRASES = {
+    "a", "ah", "and", "but", "bye", "hmm", "hm", "mm", "mhm", "oh", "or",
+    "so", "subscribe", "thank you", "thanks", "thanks for watching", "the",
+    "uh", "um", "yeah", "you",
+}
 
 
 class HudVoiceListener:
@@ -520,6 +529,7 @@ class HudVoiceListener:
         self._direct_armed_until = 0.0
         self.device_info: Optional[Dict[str, Any]] = None
         self.active = False
+        self._tx_lock = threading.Lock()
 
     def start(self) -> Optional[Dict[str, Any]]:
         if self._thread and self._thread.is_alive():
@@ -535,6 +545,11 @@ class HudVoiceListener:
         else:
             print(Fore.YELLOW + "[Mic] No local Windows input device found; awaiting browser mic bridge.")
         self._stop.clear()
+        try:
+            from SpeechToText.voice_pipeline import prewarm_whisper_async
+            prewarm_whisper_async()
+        except Exception:
+            pass
         self._thread = threading.Thread(target=self._run_loop, name="BeoHudVoiceListener", daemon=True)
         self._thread.start()
         return self.device_info
@@ -558,7 +573,7 @@ class HudVoiceListener:
         try:
             from Brain.hud_events import get_hud_bus
             bus = get_hud_bus()
-            bus.update_hud(mic_active=(not self._paused) and self.active)
+            bus.update_hud(mic_active=(not self._paused))
             if self._paused:
                 bus.set_audio_level(0.0)
                 bus.set_state("idle", subtitle="")
@@ -573,6 +588,31 @@ class HudVoiceListener:
 
     def arm_direct_window(self, seconds: float = 10.0) -> None:
         self._direct_armed_until = time.monotonic() + float(seconds)
+
+    @staticmethod
+    def _get_active_followup():
+        for mod_name, fn_name, check_attr in (
+            ("Brain.email_flow", "get_email_flow", "is_active"),
+            ("Tools.Simple_Automations.favorite_songs", "get_favorite_prompt", "is_active"),
+            ("Brain.policy", "get_approval_manager", "is_active"),
+            ("Brain.outbox", "get_outbox", "is_followup_active"),
+            ("Brain.background_tasks", "get_plan_gate", "is_active"),
+        ):
+            try:
+                mod = __import__(mod_name, fromlist=[fn_name])
+                obj = getattr(mod, fn_name)()
+                if getattr(obj, check_attr)():
+                    return obj
+            except Exception:
+                continue
+        return None
+
+    @staticmethod
+    def _is_noise_hallucination(raw: str) -> bool:
+        import re as _re
+        norm = _re.sub(r"[^a-z0-9\s]", " ", (raw or "").lower())
+        norm = _re.sub(r"\s+", " ", norm).strip()
+        return (not norm) or (norm in _WHISPER_NOISE_PHRASES)
 
     def _dispatch_transcription(self, text: str) -> None:
         raw = (text or "").strip()
@@ -595,31 +635,60 @@ class HudVoiceListener:
         except Exception:
             pass
 
+        followup = self._get_active_followup()
+        if followup is not None:
+            try:
+                if followup.is_echo_of_question(raw):
+                    return
+            except Exception:
+                pass
+
         det = WakeWordDetector(sr.Recognizer())
         is_wake, _conf = det._is_wake_word(raw)
         now = time.monotonic()
+        direct_env = os.getenv("BEO_HUD_DIRECT_VOICE", "1").strip().lower() not in ("0", "false", "no")
+        hud_mic_on = bool(
+            self.active
+            or (bus is not None and bus.get_snapshot().get("hud", {}).get("mic_active"))
+        )
+
         if is_wake:
             cmd = det._extract_command_from_wake(raw)
             if not cmd:
-                self._direct_armed_until = now + 10.0
+                self._direct_armed_until = now + 15.0
                 if bus:
                     bus.set_state("listening", subtitle="Listening...")
                     bus.set_ticker(f"WAKE: {raw[:48]}")
                 return
             raw_cmd = cmd
+        elif followup is not None:
+            raw_cmd = raw
         elif now <= self._direct_armed_until:
             raw_cmd = raw
             self._direct_armed_until = 0.0
+        elif direct_env and hud_mic_on and not self._paused and not self._is_noise_hallucination(raw):
+            raw_cmd = raw
         else:
             if bus:
                 bus.set_subtitle(raw)
                 bus.set_state("idle")
             return
 
+        print(Fore.CYAN + f"[Voice] Heard: '{raw}'")
         if bus:
             bus.set_ticker(f"VOICE: {raw_cmd[:64]}")
         if self.on_command:
+            print(Fore.GREEN + f"[Voice] Dispatch -> '{raw_cmd}'")
             threading.Thread(target=self.on_command, args=(raw_cmd,), daemon=True).start()
+
+    def _transcribe_and_dispatch_async(self, raw_pcm: bytes, sample_rate: int = 16000) -> None:
+        def _worker():
+            with self._tx_lock:
+                txt = _transcribe_with_fallback(raw_pcm, sample_rate)
+            if txt:
+                self._dispatch_transcription(txt)
+
+        threading.Thread(target=_worker, name="BeoHudSTT", daemon=True).start()
 
     def _open_stream(self):
         import sounddevice as sd
@@ -648,6 +717,7 @@ class HudVoiceListener:
         return None, 16000
 
     def _run_loop(self) -> None:
+        from collections import deque
         from Brain.hud_events import get_hud_bus
         from SpeechToText.voice_pipeline import SileroVADDetector, compute_normalized_level, emit_endpoint_chime
 
@@ -662,11 +732,15 @@ class HudVoiceListener:
         bus.update_hud(backend_mic_active=True, mic_active=not self._paused)
         vad = SileroVADDetector()
         block = max(256, int(round(active_sr * 0.05)))
+        pre_roll: deque = deque(maxlen=6)
         speech_chunks: List[np.ndarray] = []
         speech_started = False
+        active_frames = 0
         last_speech_ts = 0.0
         last_hud_ts = 0.0
         zero_sent = True
+        noise_rms = 0.0015
+        calib_left = 6
 
         try:
             while not self._stop.is_set():
@@ -689,6 +763,10 @@ class HudVoiceListener:
                     continue
 
                 if tts_busy:
+                    speech_chunks.clear()
+                    speech_started = False
+                    active_frames = 0
+                    pre_roll.clear()
                     if not zero_sent:
                         bus.set_audio_level(0.0)
                         zero_sent = True
@@ -698,52 +776,75 @@ class HudVoiceListener:
                 if mono_16k.size == 0:
                     continue
 
+                rms = float(np.sqrt(np.mean(mono_16k * mono_16k)))
+                signs = np.signbit(mono_16k)
+                zcr = float(np.mean(signs[1:] != signs[:-1])) if mono_16k.size > 2 else 0.0
+                voiced_zcr = 0.01 <= zcr <= 0.45
                 level = compute_normalized_level(mono_16k)
+                pcm_i16 = np.clip(mono_16k * 32767.0, -32768.0, 32767.0).astype("<i2")
+
+                if calib_left > 0:
+                    noise_rms = max(0.0004, min(0.005, 0.7 * noise_rms + 0.3 * rms))
+                    pre_roll.append(pcm_i16)
+                    calib_left -= 1
+                    continue
+
                 is_sp = vad.is_speech(mono_16k[:512] if mono_16k.size >= 512 else mono_16k, sample_rate=16000)
+                start_thresh = max(0.0055, noise_rms * 2.1)
+                cont_thresh = max(0.0040, noise_rms * 1.5)
+                is_onset = is_sp or (rms >= start_thresh and voiced_zcr) or (rms >= max(0.012, noise_rms * 2.8))
+                is_active = is_sp or (rms >= cont_thresh and voiced_zcr) or (rms >= max(0.008, noise_rms * 2.2))
                 now = time.monotonic()
 
-                if is_sp or level >= 0.04:
-                    if (now - last_hud_ts) >= 0.048:
-                        if not speech_started:
-                            bus.set_state("listening", subtitle="Listening...")
-                        bus.set_audio_level(level)
-                        last_hud_ts = now
-                        zero_sent = False
+                if not speech_started:
+                    if not is_onset:
+                        pre_roll.append(pcm_i16)
+                        noise_rms = max(0.0004, min(0.005, 0.92 * noise_rms + 0.08 * rms))
+                        if not zero_sent:
+                            bus.set_audio_level(0.0)
+                            zero_sent = True
+                        continue
 
-                    if not speech_started:
-                        speech_started = True
+                    speech_started = True
+                    active_frames = 1
+                    if pre_roll:
+                        speech_chunks.extend(pre_roll)
+                        pre_roll.clear()
+                    speech_chunks.append(pcm_i16)
                     last_speech_ts = now
-                    pcm_i16 = np.clip(mono_16k * 32767.0, -32768.0, 32767.0).astype("<i2")
-                    speech_chunks.append(pcm_i16)
+                    bus.set_state("listening", subtitle="Listening...")
+                    bus.set_audio_level(max(level, min(1.0, rms * 14.0)))
+                    last_hud_ts = now
+                    zero_sent = False
+                    continue
 
-                    # Cap single utterance at 12 seconds
-                    if len(speech_chunks) * 0.05 >= 12.0:
-                        raw_pcm = np.concatenate(speech_chunks).tobytes()
-                        speech_chunks.clear()
-                        speech_started = False
-                        emit_endpoint_chime()
-                        bus.set_audio_level(0.0)
-                        zero_sent = True
-                        txt = _transcribe_with_fallback(raw_pcm, 16000)
-                        self._dispatch_transcription(txt)
-                elif speech_started:
-                    pcm_i16 = np.clip(mono_16k * 32767.0, -32768.0, 32767.0).astype("<i2")
-                    speech_chunks.append(pcm_i16)
+                # Active utterance collection
+                speech_chunks.append(pcm_i16)
+                if is_active:
+                    active_frames += 1
+                    last_speech_ts = now
                     if (now - last_hud_ts) >= 0.048:
-                        bus.set_audio_level(level)
+                        bus.set_audio_level(max(level, min(1.0, rms * 14.0)))
                         last_hud_ts = now
-                    if (now - last_speech_ts) >= 0.72:
-                        raw_pcm = np.concatenate(speech_chunks).tobytes()
-                        speech_chunks.clear()
-                        speech_started = False
-                        emit_endpoint_chime()
-                        bus.set_audio_level(0.0)
-                        zero_sent = True
-                        txt = _transcribe_with_fallback(raw_pcm, 16000)
-                        self._dispatch_transcription(txt)
-                elif not zero_sent:
+                elif (now - last_hud_ts) >= 0.048:
+                    bus.set_audio_level(level)
+                    last_hud_ts = now
+
+                if (now - last_speech_ts) >= 0.60 or len(speech_chunks) * 0.05 >= 8.0:
+                    raw_pcm = np.concatenate(speech_chunks).tobytes()
+                    dur_sec = len(raw_pcm) / (2.0 * 16000.0)
+                    had_enough = active_frames >= 2
+                    speech_chunks.clear()
+                    speech_started = False
+                    active_frames = 0
                     bus.set_audio_level(0.0)
                     zero_sent = True
+                    if had_enough:
+                        emit_endpoint_chime()
+                        print(Fore.LIGHTBLACK_EX + f"[Mic] Captured {dur_sec:.2f}s -> transcribing...")
+                        self._transcribe_and_dispatch_async(raw_pcm, 16000)
+                    else:
+                        bus.set_state("idle")
         finally:
             try:
                 stream.stop()

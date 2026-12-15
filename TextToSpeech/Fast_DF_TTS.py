@@ -70,13 +70,19 @@ def _get_loop():
     return _loop
 
 
+_edge_offline_until = 0.0
+
+
 async def _generate_audio(text: str, output_file: str, voice: str, rate: str = "+0%", pitch: str = "+0Hz") -> bool:
     """Generate audio file using Edge TTS async API directly."""
+    global _edge_offline_until
     try:
         communicate = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
         await communicate.save(output_file)
         return True
     except Exception as e:
+        if "getaddrinfo" in str(e).lower() or "connect" in str(e).lower():
+            _edge_offline_until = _time.monotonic() + 30.0
         print(f"[TTS] Generation error: {e}")
         return False
 
@@ -481,7 +487,7 @@ def _synth_sentence_file(text: str, voice: str, rate: str, pitch: str) -> Option
                 pass
 
     # Optional Gemini TTS ONLY if explicitly configured via voice='Rasalgethi' or BEO_TTS_PROVIDER='gemini'
-    if provider == "gemini" or (voice or "").strip().lower() == "rasalgethi":
+    if provider == "gemini" or (provider != "edge" and (voice or "").strip().lower() == "rasalgethi"):
         with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as tmpw:
             wav_file = tmpw.name
         if _generate_gemini_rasalgethi_wav(clean_text, wav_file, DEFAULT_GEMINI_VOICE):
@@ -498,26 +504,39 @@ def _synth_sentence_file(text: str, voice: str, rate: str, pitch: str) -> Option
 
     edge_voice = (
         DEFAULT_EDGE_FALLBACK_VOICE
-        if (not voice or voice.strip().lower() == "rasalgethi")
+        if (provider in ("edge", "edge_tts") or not voice or voice.strip().lower() == "rasalgethi")
         else voice.strip()
     )
     edge_rate = rate or DEFAULT_TTS_RATE
     edge_pitch = pitch or DEFAULT_TTS_PITCH
 
     success = False
-    loop = asyncio.new_event_loop()
-    try:
-        success = loop.run_until_complete(
-            _generate_audio(clean_text, output_file, edge_voice, rate=edge_rate, pitch=edge_pitch)
-        )
-    finally:
-        loop.close()
+    attempts = 2 if provider in ("edge", "edge_tts") else 1
+    if provider in ("edge", "edge_tts") or _time.monotonic() >= _edge_offline_until:
+        for attempt in range(attempts):
+            loop = asyncio.new_event_loop()
+            try:
+                success = loop.run_until_complete(
+                    asyncio.wait_for(
+                        _generate_audio(clean_text, output_file, edge_voice, rate=edge_rate, pitch=edge_pitch),
+                        timeout=8.0,
+                    )
+                )
+            except Exception:
+                success = False
+            finally:
+                loop.close()
+            if success and os.path.exists(output_file) and os.path.getsize(output_file) > 0:
+                break
+            if attempt + 1 < attempts:
+                _time.sleep(0.15)
 
     if success and os.path.exists(output_file) and os.path.getsize(output_file) > 0:
         return _master_audio_file(output_file)
 
-    # 3. Last-resort offline Windows SAPI fallback (only when Kokoro & Edge-TTS both unavailable)
-    if os.name == "nt":
+    # 3. Last-resort offline Windows SAPI fallback (disabled when locked to Edge SoniaNeural only)
+    allow_sapi = os.getenv("BEO_TTS_ALLOW_SAPI_FALLBACK", "0" if provider in ("edge", "edge_tts") else "1") == "1"
+    if os.name == "nt" and allow_sapi:
         try:
             import win32com.client  # type: ignore
             wav_file = output_file[:-4] + ".wav"

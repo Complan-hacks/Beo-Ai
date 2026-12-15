@@ -171,6 +171,36 @@ def _pcm16_to_wav_bytes(pcm16: bytes, sample_rate: int = 16000) -> bytes:
     return buf.getvalue()
 
 
+def normalize_pcm16_for_stt(pcm16_bytes: bytes, target_peak: float = 0.65, max_gain: float = 12.0) -> bytes:
+    """Apply bounded AGC boost to quiet microphone PCM16 audio before STT."""
+    if not pcm16_bytes or len(pcm16_bytes) < 4:
+        return pcm16_bytes
+    usable = len(pcm16_bytes) - (len(pcm16_bytes) % 2)
+    arr = np.frombuffer(pcm16_bytes[:usable], dtype="<i2").astype(np.float32) / 32768.0
+    if arr.size == 0:
+        return pcm16_bytes
+    peak = float(np.max(np.abs(arr)))
+    if 0.002 < peak < target_peak:
+        gain = min(float(max_gain), float(target_peak) / peak)
+        arr = np.clip(arr * gain, -1.0, 1.0)
+        return (arr * 32767.0).astype("<i2").tobytes()
+    return pcm16_bytes[:usable]
+
+
+_stt_cloud_cooldown_until: Dict[str, float] = {}
+
+
+def prewarm_whisper_async() -> None:
+    """Pre-load local faster-whisper model in background so fallback has zero cold-start lag."""
+    def _bg():
+        try:
+            _get_whisper_model()
+        except Exception:
+            pass
+
+    threading.Thread(target=_bg, name="BeoWhisperPrewarm", daemon=True).start()
+
+
 def transcribe_pcm16(
     pcm16_bytes: bytes,
     sample_rate: int = 16000,
@@ -178,11 +208,23 @@ def transcribe_pcm16(
 ) -> str:
     """
     Transcribe raw PCM16 mono audio.
-    Defaults to local `faster-whisper` (`int8`), with optional `groq` or `deepgram` cloud toggle.
+    Uses `groq` (`whisper-large-v3-turbo`) or `deepgram` when configured (`auto`),
+    with local `faster-whisper` (`int8`) fallback.
     """
     if not pcm16_bytes:
         return ""
-    prov = (provider or os.getenv("BEO_STT_PROVIDER") or "faster_whisper").strip().lower()
+    pcm16_bytes = normalize_pcm16_for_stt(pcm16_bytes)
+    now = time.monotonic()
+    raw_prov = (provider or os.getenv("BEO_STT_PROVIDER") or "auto").strip().lower()
+    if raw_prov == "auto":
+        if (os.getenv("GROQ_API_KEY") or "").strip() and now >= _stt_cloud_cooldown_until.get("groq", 0.0):
+            prov = "groq"
+        elif (os.getenv("DEEPGRAM_API_KEY") or "").strip() and now >= _stt_cloud_cooldown_until.get("deepgram", 0.0):
+            prov = "deepgram"
+        else:
+            prov = "faster_whisper"
+    else:
+        prov = raw_prov
 
     if prov == "groq":
         key = (os.getenv("GROQ_API_KEY") or "").strip()
@@ -193,12 +235,13 @@ def transcribe_pcm16(
                     "https://api.groq.com/openai/v1/audio/transcriptions",
                     headers={"Authorization": f"Bearer {key}"},
                     files={"file": ("audio.wav", wav_data, "audio/wav")},
-                    data={"model": os.getenv("GROQ_STT_MODEL", "whisper-large-v3-turbo")},
-                    timeout=12,
+                    data={"model": os.getenv("GROQ_STT_MODEL", "whisper-large-v3-turbo"), "language": "en"},
+                    timeout=6,
                 )
                 if resp.status_code == 200:
                     return (resp.json().get("text") or "").strip()
             except Exception as exc:
+                _stt_cloud_cooldown_until["groq"] = time.monotonic() + 30.0
                 print(f"[STT] Groq fallback to faster-whisper: {exc}")
 
     if prov == "deepgram":
@@ -210,13 +253,14 @@ def transcribe_pcm16(
                     "https://api.deepgram.com/v1/listen?model=nova-2&smart_format=true",
                     headers={"Authorization": f"Token {key}", "Content-Type": "audio/wav"},
                     data=wav_data,
-                    timeout=12,
+                    timeout=6,
                 )
                 if resp.status_code == 200:
                     channels = resp.json().get("results", {}).get("channels", [])
                     if channels:
                         return (channels[0].get("alternatives", [{}])[0].get("transcript") or "").strip()
             except Exception as exc:
+                _stt_cloud_cooldown_until["deepgram"] = time.monotonic() + 30.0
                 print(f"[STT] Deepgram fallback to faster-whisper: {exc}")
 
     # Local-first faster-whisper int8 CPU path

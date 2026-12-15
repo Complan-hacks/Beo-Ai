@@ -579,9 +579,14 @@ class _BrowserMicBridge:
     """Buffers 16kHz PCM16 audio chunks streamed over /ws from browser getUserMedia."""
 
     def __init__(self) -> None:
+        from collections import deque
+        self._lock = threading.Lock()
+        self._pre_roll: deque = deque(maxlen=8)
         self._chunks: list = []
         self._speech_started = False
         self._last_speech_ts = 0.0
+        self._speech_start_ts = 0.0
+        self._noise_rms = 0.004
         self._vad = None
 
     def process_chunk(self, pcm16_b64: str, sample_rate: int = 16000) -> Optional[str]:
@@ -603,32 +608,58 @@ class _BrowserMicBridge:
         if f16.size == 0:
             return None
 
-        if self._vad is None:
-            self._vad = SileroVADDetector()
         bus = get_hud_bus()
-        level = compute_normalized_level(f16)
-        is_sp = self._vad.is_speech(f16[:512] if f16.size >= 512 else f16, sample_rate=16000)
-        now = time.monotonic()
+        audio_bytes: Optional[bytes] = None
+        with self._lock:
+            if self._vad is None:
+                self._vad = SileroVADDetector()
+            rms = float(np.sqrt(np.mean(f16 * f16)))
+            signs = np.signbit(f16)
+            zcr = float(np.mean(signs[1:] != signs[:-1])) if f16.size > 2 else 0.0
+            voiced_zcr = 0.01 <= zcr <= 0.45
+            level = compute_normalized_level(f16)
+            is_sp = self._vad.is_speech(f16[:512] if f16.size >= 512 else f16, sample_rate=16000)
+            start_thresh = max(0.0055, self._noise_rms * 2.1)
+            cont_thresh = max(0.0040, self._noise_rms * 1.5)
+            adaptive_speech = (rms >= (cont_thresh if self._speech_started else start_thresh) and voiced_zcr) or (
+                rms >= max(0.012, self._noise_rms * 2.8)
+            )
+            pcm_i16 = np.clip(f16 * 32767.0, -32768.0, 32767.0).astype("<i2")
+            now = time.monotonic()
 
-        if is_sp or level >= 0.04:
-            if not self._speech_started:
-                self._speech_started = True
-                bus.set_state("listening", subtitle="Listening...")
-            bus.set_audio_level(level)
-            self._last_speech_ts = now
-            self._chunks.append(np.clip(f16 * 32767.0, -32768.0, 32767.0).astype("<i2"))
-        elif self._speech_started:
-            self._chunks.append(np.clip(f16 * 32767.0, -32768.0, 32767.0).astype("<i2"))
-            if (now - self._last_speech_ts) >= 0.72:
-                audio_bytes = np.concatenate(self._chunks).tobytes()
-                self._chunks.clear()
-                self._speech_started = False
-                emit_endpoint_chime()
-                bus.set_audio_level(0.0)
-                text = _transcribe_with_fallback(audio_bytes, 16000)
-                if text:
-                    get_hud_voice_listener(on_command=_execute_command_sync)._dispatch_transcription(text)
-                    return text
+            if is_sp or adaptive_speech:
+                if not self._speech_started:
+                    self._speech_started = True
+                    self._speech_start_ts = now
+                    if self._pre_roll:
+                        self._chunks.extend(self._pre_roll)
+                        self._pre_roll.clear()
+                    bus.update_hud(mic_active=True)
+                    bus.set_state("listening", subtitle="Listening...")
+                bus.set_audio_level(max(level, min(1.0, rms * 14.0)))
+                self._last_speech_ts = now
+                self._chunks.append(pcm_i16)
+                if (now - self._speech_start_ts) >= 8.0:
+                    audio_bytes = np.concatenate(self._chunks).tobytes()
+                    self._chunks.clear()
+                    self._speech_started = False
+            elif self._speech_started:
+                self._chunks.append(pcm_i16)
+                if (now - self._last_speech_ts) >= 0.60:
+                    audio_bytes = np.concatenate(self._chunks).tobytes()
+                    self._chunks.clear()
+                    self._speech_started = False
+            else:
+                self._pre_roll.append(pcm_i16)
+                self._noise_rms = max(0.0004, min(0.005, 0.92 * self._noise_rms + 0.08 * rms))
+
+        if audio_bytes:
+            emit_endpoint_chime()
+            bus.set_audio_level(0.0)
+            text = _transcribe_with_fallback(audio_bytes, 16000)
+            if text:
+                get_hud_voice_listener(on_command=_execute_command_sync)._dispatch_transcription(text)
+                return text
         return None
 
 

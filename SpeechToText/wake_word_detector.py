@@ -271,25 +271,28 @@ class WakeWordDetector:
         raw = (text or "").strip()
         low = raw.lower()
 
-        # Exact longest-first word-boundary prefix strip
+        # Exact longest-first word-boundary prefix strip (allowing punctuation between prefix & wake word)
         for phrase in sorted(WAKE_PHRASES, key=len, reverse=True):
-            m = re.match(rf"^(?:.*?\b)?{re.escape(phrase)}\b[\s,:;-]*(.*)$", low, flags=re.I)
+            parts = phrase.split()
+            pattern_phrase = r"[\s,.:;!-]+".join(re.escape(p) for p in parts)
+            m = re.match(rf"^(?:.*?\b)?{pattern_phrase}\b[\s,:;!-]*(.*)$", low, flags=re.I)
             if m:
                 tail_len = len(m.group(1))
-                return raw[len(raw) - tail_len:].lstrip(" ,:;-").strip() if tail_len else ""
+                return raw[len(raw) - tail_len:].lstrip(" ,:;-.").strip() if tail_len else ""
 
         # Fuzzy removal for prefixed mishearings (e.g. "hey ...")
         words = low.split()
-        has_prefix = bool(words) and (words[0] in WAKE_PREFIXES or words[0] == "okay")
+        has_prefix = bool(words) and (words[0].strip(",.:;!?") in WAKE_PREFIXES or words[0].strip(",.:;!?") == "okay")
         for count in (3, 2, 1):
             if len(words) >= count:
                 if count == 1 and has_prefix:
                     continue
-                potential_wake = " ".join(words[:count]).strip(" ,:;-")
+                potential_wake = re.sub(r"[^a-z0-9\s]", " ", " ".join(words[:count])).strip()
+                potential_wake = re.sub(r"\s+", " ", potential_wake)
                 targets = WAKE_PHRASES if count > 1 else WAKE_CORE_VARIANTS
                 for phrase in targets:
                     if SequenceMatcher(None, potential_wake, phrase).ratio() >= 0.75:
-                        return " ".join(raw.split()[count:]).strip()
+                        return " ".join(raw.split()[count:]).lstrip(" ,:;-.").strip()
 
         return ""
 

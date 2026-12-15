@@ -22,10 +22,10 @@ ADDRESS_AS = (os.getenv("BEO_ADDRESS_AS") or os.getenv("BUDDHA_ADDRESS_AS") or "
 # Primary wake word and recognizer misheard variants (matched case-insensitively)
 WAKE_WORD = (os.getenv("BEO_WAKE_WORD") or os.getenv("BUDDHA_WAKE_WORD") or "hey beo").strip() or "hey beo"
 
-WAKE_PREFIXES = ("hey", "hay", "hi", "ok", "hello")
-WAKE_CORE_VARIANTS = ("beo", "bayo", "beyo", "baio", "b o", "be o", "bee oh", "bey oh")
-# Common everyday words ("bio", "bayou") are ONLY accepted when preceded by hey/hay/hi/ok
-WAKE_PREFIX_ONLY_VARIANTS = ("bio", "bayou")
+WAKE_PREFIXES = ("hey", "hay", "hi", "ok", "okay", "hello")
+WAKE_CORE_VARIANTS = ("beo", "bayo", "beyo", "baio", "b o", "be o", "bee oh", "bey oh", "b e o", "beau", "veo")
+# Common everyday words ("bio", "bayou", "bo") are ONLY accepted when preceded by hey/hay/hi/ok/okay/hello
+WAKE_PREFIX_ONLY_VARIANTS = ("bio", "bayou", "bo", "be you")
 
 WAKE_PHRASES = [
     *(f"{prefix} {variant}" for prefix in WAKE_PREFIXES for variant in (*WAKE_CORE_VARIANTS, *WAKE_PREFIX_ONLY_VARIANTS)),
