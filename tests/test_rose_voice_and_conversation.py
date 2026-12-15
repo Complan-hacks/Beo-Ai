@@ -180,3 +180,64 @@ class TestRoseVoiceAndConversation(unittest.TestCase):
             ws = get_workspace_state()
             self.assertTrue(ws["camera_active"])
             self.assertEqual(ws["tracked_objects"], ["pumpkin"])
+
+    def test_03_sonianeural_only_no_sapi_and_youtube_google_services(self):
+        # 1. SoniaNeural-only TTS never falls back to another voice (e.g. SAPI/Rasalgethi) when provider=edge
+        with patch.dict(os.environ, {"BEO_TTS_PROVIDER": "edge", "BEO_TTS_VOICE": "en-GB-SoniaNeural"}, clear=False):
+            os.environ.pop("BEO_TTS_ALLOW_SAPI_FALLBACK", None)
+            with patch.object(tts_mod, "_generate_audio", return_value=False) as m_edge, \
+                 patch.object(tts_mod, "_generate_gemini_rasalgethi_wav") as m_gem:
+                res = tts_mod._synth_sentence_file("Testing voice lock.", "en-US-GuyNeural", "-4%", "-2Hz")
+                self.assertIsNone(res)
+                self.assertEqual(m_edge.call_count, 2)  # 1 retry, no SAPI fallback
+                for call in m_edge.call_args_list:
+                    self.assertEqual(call.args[2], "en-GB-SoniaNeural")
+                m_gem.assert_not_called()
+
+        # 2. YouTube + all Google web services open via fast_path -> open_web / open_gemini
+        from Brain.fast_path import try_fast_path
+        from DATA.web_data import websites
+
+        for cmd, expected_url in (
+            ("open youtube", "https://www.youtube.com"),
+            ("open google", "https://www.google.com"),
+            ("open gmail", "https://mail.google.com"),
+            ("open google drive", "https://drive.google.com"),
+            ("open google calendar", "https://calendar.google.com"),
+            ("open google docs", "https://docs.google.com"),
+            ("open google sheets", "https://sheets.google.com"),
+            ("open google maps", "https://maps.google.com"),
+            ("open google meet", "https://meet.google.com"),
+            ("open google photos", "https://photos.google.com"),
+            ("open youtube music", "https://music.youtube.com"),
+        ):
+            fp = try_fast_path(cmd)
+            self.assertIsNotNone(fp, f"Expected fast_path match for {cmd!r}")
+            self.assertEqual(fp["result"].tool, "open_web")
+            site = fp["result"].params["site_name"]
+            self.assertEqual(websites[site], expected_url)
+
+        fp_gem = try_fast_path("open gemini")
+        self.assertIsNotNone(fp_gem)
+        self.assertEqual(fp_gem["result"].tool, "open_gemini")
+
+        fp_yt_play = try_fast_path("play lofi beats on youtube")
+        self.assertIsNotNone(fp_yt_play)
+        self.assertEqual(fp_yt_play["result"].tool, "play_music_youtube")
+
+        fp_gmail = try_fast_path("check my email")
+        self.assertIsNotNone(fp_gmail)
+        self.assertEqual(fp_gmail["result"].tool, "gmail_check_unread")
+
+        fp_cal = try_fast_path("check calendar")
+        self.assertIsNotNone(fp_cal)
+        self.assertEqual(fp_cal["result"].tool, "calendar_today")
+
+        # 3. Verify open_web opens mocked browser URL cleanly
+        opened = []
+        with patch("webbrowser.open", side_effect=lambda u: opened.append(u) or True):
+            from Tools.Simple_Automations.Web_open import open_web
+            open_web("youtube")
+            open_web("gmail")
+            open_web("google drive")
+        self.assertEqual(opened, ["https://www.youtube.com", "https://mail.google.com", "https://drive.google.com"])

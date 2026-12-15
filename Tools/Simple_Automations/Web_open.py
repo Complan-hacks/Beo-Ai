@@ -16,8 +16,14 @@ def open_web(web_name):
     Args:
         web_name: Text input containing website names
     """
+    clean_name = " ".join((web_name or "").lower().split())
+    if clean_name in websites:
+        webbrowser.open(websites[clean_name])
+        print("Opening websites...")
+        return
+
     # Convert input to lowercase and split into individual words
-    website_name = web_name.lower().split()
+    website_name = clean_name.split()
     
     # Dictionary to count occurrences of each website keyword
     count = {}

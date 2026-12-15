@@ -80,3 +80,77 @@ class TestHudVoiceCapture(unittest.TestCase):
         res = bridge.process_chunk(b64, sample_rate=16000)
         self.assertIsNone(res)
         self.assertTrue(bridge._speech_started)
+
+    def test_04_hud_direct_voice_followup_and_whisper_wake_variants(self):
+        det = WakeWordDetector(sr.Recognizer())
+        for phrase, expected_cmd in (
+            ("Hey, Bio. What time is it?", "What time is it?"),
+            ("Hey, Beau, open Chrome", "open Chrome"),
+            ("Okay, Beo, check weather", "check weather"),
+        ):
+            ok, _ = det._is_wake_word(phrase)
+            self.assertTrue(ok, f"Expected wake match for {phrase!r}")
+            self.assertEqual(det._extract_command_from_wake(phrase), expected_cmd)
+
+        heard = []
+        listener = HudVoiceListener(on_command=lambda txt: heard.append(txt))
+        get_hud_bus().update_hud(mic_active=True)
+        # Ambient Whisper hallucination is ignored when no follow-up is active
+        listener._dispatch_transcription("but.")
+        self.assertEqual(heard, [])
+        # Real voice command in active HUD dispatches without requiring wake word
+        listener._dispatch_transcription("what time is it")
+        self.assertEqual(heard, ["what time is it"])
+
+        # Active follow-up flow (e.g., EmailFlow) receives even short spoken replies
+        from Brain.email_flow import get_email_flow
+        ef = get_email_flow()
+        ef.reset()
+        try:
+            ef.handle_turn("send an email to abhinavabhilash4")
+            self.assertTrue(ef.is_active())
+            listener._dispatch_transcription("project update")
+            self.assertEqual(heard[-1], "project update")
+        finally:
+            ef.reset()
+
+    def test_05_quiet_mic_agc_and_browser_bridge_preroll_dispatch(self):
+        from SpeechToText.voice_pipeline import normalize_pcm16_for_stt
+
+        # Quiet 16kHz PCM16 (~0.01 peak) should be boosted cleanly without clipping
+        t = np.linspace(0, 0.5, 8000, endpoint=False, dtype=np.float32)
+        quiet = (0.01 * np.sin(2.0 * np.pi * 300.0 * t) * 32767.0).astype("<i2").tobytes()
+        boosted = np.frombuffer(normalize_pcm16_for_stt(quiet), dtype="<i2").astype(np.float32) / 32768.0
+        self.assertGreater(float(np.max(np.abs(boosted))), 0.1)
+        self.assertLessEqual(float(np.max(np.abs(boosted))), 1.0)
+
+        # _BrowserMicBridge captures pre-roll + quiet speech (rms ~0.006) + endpoint and dispatches command
+        bridge = _BrowserMicBridge()
+        dispatched = []
+        pre = base64.b64encode((np.ones(800, dtype="<i2") * 30).tobytes()).decode("ascii")
+        speech = base64.b64encode((np.sin(2.0 * np.pi * 220.0 * np.linspace(0, 0.05, 800, endpoint=False)) * 800).astype("<i2").tobytes()).decode("ascii")
+        silence = base64.b64encode(np.zeros(800, dtype="<i2").tobytes()).decode("ascii")
+
+        with (
+            patch("SpeechToText.SpeechToText_python._transcribe_with_fallback", return_value="what time is it") as m_tx,
+            patch("hud_server._execute_command_sync", side_effect=lambda txt: dispatched.append(txt) or {"status": "success"}) as m_exec,
+        ):
+            from SpeechToText.SpeechToText_python import get_hud_voice_listener
+            listener = get_hud_voice_listener()
+            listener._paused = False
+            bridge.process_chunk(pre, sample_rate=16000)
+            bridge.process_chunk(speech, sample_rate=16000)
+            self.assertTrue(bridge._speech_started)
+            self.assertGreaterEqual(len(bridge._chunks), 2)
+            # Simulate 0.9s elapsed before silence chunk arrives
+            bridge._last_speech_ts -= 0.95
+            out = bridge.process_chunk(silence, sample_rate=16000)
+            self.assertEqual(out, "what time is it")
+            self.assertTrue(m_tx.called)
+            import time
+            for _ in range(25):
+                if dispatched:
+                    break
+                time.sleep(0.02)
+            self.assertTrue(m_exec.called)
+        self.assertEqual(dispatched, ["what time is it"])
